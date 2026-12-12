@@ -38,7 +38,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     -o /app/monitor-core .
 
 # ---- Runtime Stage ----
-FROM alpine:3.19 AS runner
+FROM alpine:3.24 AS runner
 WORKDIR /app
 
 # Install ca-certificates for HTTPS and curl for healthcheck
