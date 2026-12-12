@@ -52,7 +52,7 @@ what is deliberately **not** built yet.
 
 ## 2. Stack & dependencies
 
-- **Language:** Go 1.26 (`go.mod` — `go 1.26.9`).
+- **Language:** Go 1.26 (`go.mod` — `go 1.26.12`).
 - **Router:** `github.com/gorilla/mux`.
 - **SQL builder:** `github.com/Masterminds/squirrel` (imported as `sq`) — **no ORM**.
 - **Datastores — two of them:**
