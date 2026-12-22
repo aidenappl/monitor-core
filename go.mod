@@ -6,7 +6,7 @@ require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.43.0
 	github.com/DATA-DOG/go-sqlmock v1.5.2
 	github.com/Masterminds/squirrel v1.5.4
-	github.com/aidenappl/courier-go v0.0.0-20261222150103-2e367af0110d
+	github.com/aidenappl/courier-go v0.1.0
 	github.com/aidenappl/go-forta v1.13.1
 	github.com/aidenappl/go-keyring v1.0.2
 	github.com/aidenappl/go-monitor v0.0.11
