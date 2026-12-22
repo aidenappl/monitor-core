@@ -8,8 +8,8 @@ github.com/DATA-DOG/go-sqlmock v1.5.2 h1:OcvFkGmslmlZibjAjaHm3L//6LiuBgolP7Oputl
 github.com/DATA-DOG/go-sqlmock v1.5.2/go.mod h1:88MAG/4G7SMwSE3CeA0ZKzrT5CiOU3OJ+JlNzwDqpNU=
 github.com/Masterminds/squirrel v1.5.4 h1:uUcX/aBc8O7Fg9kaISIUsHXdKuqehiXAMQTYX8afzqM=
 github.com/Masterminds/squirrel v1.5.4/go.mod h1:NNaOrjSoIDfDA40n7sr2tPNZRfjzjA400rg+riTZj10=
-github.com/aidenappl/courier-go v0.0.0-20261222150103-2e367af0110d h1:IXskazqip+VtZqj4Z2uaQlFrNmgc7Gz3Llqq5YhcDCM=
-github.com/aidenappl/courier-go v0.0.0-20261222150103-2e367af0110d/go.mod h1:ahsLJ3zhgR0rnewQFwdk7QKMKOht1N2duR7rXHbIMkE=
+github.com/aidenappl/courier-go v0.1.0 h1:owCBOkCi0Zplaoojt5Fw7ZoNpvvOjVDpk0s6Mqo0Zfk=
+github.com/aidenappl/courier-go v0.1.0/go.mod h1:ahsLJ3zhgR0rnewQFwdk7QKMKOht1N2duR7rXHbIMkE=
 github.com/aidenappl/go-forta v1.13.1 h1:OpN8ipL4SweyMbztK8tE+9GCmbL4JU5q8z4EOTV5XmE=
 github.com/aidenappl/go-forta v1.13.1/go.mod h1:Tgt0RDZtznZ8oXbN9QVGHYgk0RR1nGgrMJ3YcPI8hdI=
 github.com/aidenappl/go-keyring v1.0.2 h1:rD5qbs9T4Pyu1vmCYAgSzGdlzxeB2Ac+whycn6hD0LA=
