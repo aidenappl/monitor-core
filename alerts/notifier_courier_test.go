@@ -167,6 +167,10 @@ func TestCourierErrors(t *testing.T) {
 			if tc.noAddress && strings.Contains(err.Error(), "a@example.com") {
 				t.Errorf("address in error: %v", err)
 			}
+			if r := DeliveryReason("email", err); strings.Contains(r, "a@example.com") ||
+				(tc.stage == "suppressed") != strings.Contains(r, "suppressed in Courier") {
+				t.Errorf("DeliveryReason %q", r)
+			}
 		})
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	courier "github.com/aidenappl/courier-go"
 	"github.com/aidenappl/monitor-core/env"
 	"github.com/aidenappl/monitor-core/structs"
 )
@@ -105,6 +106,11 @@ func DeliveryReason(channelType string, err error) string {
 	label := channelType
 	if label == "" {
 		label = "destination"
+	}
+
+	if errors.Is(err, courier.ErrSuppressed) {
+		return "every recipient is suppressed in Courier (an earlier bounce, complaint or unsubscribe), so nothing was sent: " +
+			"check the app's suppressions at courier.appleby.cloud"
 	}
 
 	var ne *NotifyError
