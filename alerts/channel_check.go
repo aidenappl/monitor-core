@@ -11,6 +11,8 @@ import (
 	"strings"
 	"syscall"
 
+	courier "github.com/aidenappl/courier-go"
+	"github.com/aidenappl/monitor-core/env"
 	"github.com/aidenappl/monitor-core/structs"
 )
 
@@ -61,7 +63,9 @@ func ValidateChannelConfig(channel *structs.NotificationChannel) error {
 		if strings.TrimSpace(cfg.To) == "" {
 			return badConfig("to is required for email channels")
 		}
-		if cfg.SMTPHost == "" {
+		// A channel with no SMTP server of its own is sent the server-wide way:
+		// through Courier when MAIL_PROVIDER=courier, else MON_SMTP_*.
+		if cfg.SMTPHost == "" && env.MailProvider != env.MailCourier {
 			return badConfig("smtp_host is required for email channels (or set MON_SMTP_* on the server)")
 		}
 	default:
@@ -102,6 +106,11 @@ func DeliveryReason(channelType string, err error) string {
 	label := channelType
 	if label == "" {
 		label = "destination"
+	}
+
+	if errors.Is(err, courier.ErrSuppressed) {
+		return "every recipient is suppressed in Courier (an earlier bounce, complaint or unsubscribe), so nothing was sent: " +
+			"check the app's suppressions at courier.appleby.cloud"
 	}
 
 	var ne *NotifyError

@@ -1732,7 +1732,8 @@ uniqueness and deduplicates only when a background merge happens to run:
   Keyring secrets granted to each zone's monitor-core token), so a channel can be just
   `{"to": "..."}`. A channel that sets `smtp_host` keeps ALL of its own settings — they are never
   mixed. Values are read once at boot (Keyring `InjectEnv` → `env.Load`), so a changed secret
-  needs a restart. Both zones route alerts through policies first: a policy that matches but has
+  needs a restart. `MAIL_PROVIDER` decides whether that server-wide mail goes over SMTP or
+  through Courier (see *Alert mail* in §8). Both zones route alerts through policies first: a policy that matches but has
   an empty channel list swallows the alert before the rule's own channels are consulted
   (`matchedChannelIDs`), so wire channels into the policies, not only the rules.
 - **Notification policies (fixed by migration 121):** `position` is an evaluation order and
@@ -2575,6 +2576,49 @@ are listed in §4.
     `TestStreamEndsWhenDrainingStarts`.
 
 ---
+
+### Alert mail: SMTP or Courier (APL-895)
+
+Server-wide alert mail is what email channels with no `smtp_host` of their own receive (just
+`{"to": "..."}`). It can go out through Courier, appleby.cloud's mail API, using the
+`github.com/aidenappl/courier-go` client. A channel that names its own SMTP server always
+uses it, whatever the provider.
+
+| `MAIL_PROVIDER` | Server-wide mail |
+|---|---|
+| `smtp` (default) | `MON_SMTP_*`, as before. |
+| `courier` | Courier only (`alerts/notifier.go:sendCourier`). `MON_SMTP_*` is unused, and an email channel validates without any SMTP. |
+| `both` | SMTP delivers and decides the outcome. The same mail is also submitted to Courier. Courier's `monitor` app is in **shadow** mode, so it is recorded there but never delivered. A Courier failure is only a `mail.courier_shadow.failed` warning. |
+
+Env (all read once at boot):
+
+| Variable | Source | Meaning |
+|---|---|---|
+| `MAIL_PROVIDER` | stack env | `smtp`, `courier` or `both`. Anything else means `smtp` and raises preflight `mail.provider`. |
+| `MONITOR_COURIER_KEY` | Keyring (secret 216) | The `monitor` app's `crr_live_` key. It must be granted to each zone's monitor-core Keyring token before the provider leaves `smtp`; preflight `mail.courier_key` warns when it is missing. |
+| `MON_COURIER_FROM` | stack env | Courier's From. It must be on a domain the Courier app is granted (`appleby.cloud`). When empty it falls back to `MON_SMTP_FROM`. The channel's own `from_email` is an SMTP setting and is not used. `from_name` is used, defaulting to "Monitor". |
+| `COURIER_URL` | stack env, optional | Default `https://courier.appleby.cloud`. |
+
+How Courier sends behave:
+
+- Courier sends one message per recipient, where SMTP sends one message to all of them.
+- Each send carries an `Idempotency-Key`, tag `monitor-alert` and metadata `channel_id`.
+- 429 and 5xx are retried inside courier-go (2 retries, honouring `Retry-After`) with the same key, so nothing is sent twice. The whole send is capped at 30 s, and it runs on the router's per-channel goroutine, so a slow Courier never blocks evaluation.
+
+How Courier errors map:
+
+- Errors become a `NotifyError` with stage `courier`, or stage `suppressed` when **every** recipient is suppressed. That one is final and is not a Courier outage: `DeliveryReason` points at the app's suppressions.
+- The error text keeps Courier's status, code and request id, never its message, which can quote addresses.
+- Some recipients suppressed (or rejected) is not a failure. Each skipped recipient is logged as `mail.courier_recipient_skipped`.
+
+**Cutover runbook.** The orchestrator or Aiden does this; Lattice stack env and Keyring grants are never changed from a PR.
+
+1. **Grant** Keyring `MONITOR_COURIER_KEY` to each zone's monitor-core token. Set `MON_COURIER_FROM` (e.g. `Monitor <alerts@appleby.cloud>`) and `MAIL_PROVIDER=both`, then redeploy.
+2. **Capture shadow (1 day):** SMTP keeps delivering. Check that each alert email appears in Courier under app `monitor` as `shadowed`, with the same recipients and subject, and that Monitor shows no `mail.courier_shadow.failed`. Send a test from a channel's *Test* button to force one.
+3. **Go live:** switch the Courier app `monitor` to live mode, then set `MAIL_PROVIDER=courier` and redeploy. Watch `alert.notify.failed` with `channel_type=email`, and Courier's delivery events.
+4. **Fallback (30 days):** keep `MON_SMTP_*` in Keyring and the SMTP code in place.
+
+**Rollback:** set `MAIL_PROVIDER=smtp` and redeploy. It is one variable, and nothing else changes. Remove the SMTP path and `MON_SMTP_*` only after the 30 days, in a separate change.
 
 ## 9. Rules & guardrails
 
