@@ -91,7 +91,43 @@ func Env() []Check {
 
 	checks = append(checks, unresolvedInterpolation()...)
 	checks = append(checks, telemetryConfig()...)
+	checks = append(checks, mailConfig()...)
 
+	return checks
+}
+
+// mailConfig catches a MAIL_PROVIDER that can't do what it names (APL-895).
+// None is fatal: alert mail is one channel type among several, and the SMTP
+// path keeps working whatever Courier's state.
+func mailConfig() []Check {
+	var checks []Check
+	if env.MailProviderInvalid != "" {
+		checks = append(checks, Check{
+			Name:     "mail.provider",
+			Severity: Warn,
+			Detail:   fmt.Sprintf("MAIL_PROVIDER=%q is not smtp, courier or both, so alert mail goes through SMTP.", env.MailProviderInvalid),
+			Remedy:   "Set MAIL_PROVIDER to smtp, courier or both (AGENTS.md \"Alert mail\").",
+		})
+	}
+	if env.MailProvider != env.MailSMTP {
+		if env.CourierKey == "" {
+			checks = append(checks, Check{
+				Name:     "mail.courier_key",
+				Severity: Warn,
+				Detail: "MAIL_PROVIDER=" + env.MailProvider + " but MONITOR_COURIER_KEY is empty, so every Courier send " +
+					"is refused (with both, SMTP still delivers).",
+				Remedy: "Grant Keyring MONITOR_COURIER_KEY to this zone's monitor-core token, or set MAIL_PROVIDER=smtp.",
+			})
+		}
+		if env.CourierFrom == "" {
+			checks = append(checks, Check{
+				Name:     "mail.courier_from",
+				Severity: Warn,
+				Detail:   "MAIL_PROVIDER=" + env.MailProvider + " but neither MON_COURIER_FROM nor MON_SMTP_FROM is set, so Courier mail falls back to the Courier app's default_from or is refused.",
+				Remedy:   "Set MON_COURIER_FROM to an address on appleby.cloud (e.g. Monitor <alerts@appleby.cloud>).",
+			})
+		}
+	}
 	return checks
 }
 

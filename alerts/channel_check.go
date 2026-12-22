@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/aidenappl/monitor-core/env"
 	"github.com/aidenappl/monitor-core/structs"
 )
 
@@ -61,7 +62,9 @@ func ValidateChannelConfig(channel *structs.NotificationChannel) error {
 		if strings.TrimSpace(cfg.To) == "" {
 			return badConfig("to is required for email channels")
 		}
-		if cfg.SMTPHost == "" {
+		// A channel with no SMTP server of its own is sent the server-wide way:
+		// through Courier when MAIL_PROVIDER=courier, else MON_SMTP_*.
+		if cfg.SMTPHost == "" && env.MailProvider != env.MailCourier {
 			return badConfig("smtp_host is required for email channels (or set MON_SMTP_* on the server)")
 		}
 	default:

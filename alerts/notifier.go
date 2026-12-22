@@ -2,10 +2,10 @@ package alerts
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/aidenappl/monitor-core/env"
 	"html"
 	"net"
 	"net/http"
@@ -14,7 +14,10 @@ import (
 	"strings"
 	"time"
 
+	courier "github.com/aidenappl/courier-go"
+	"github.com/aidenappl/monitor-core/env"
 	"github.com/aidenappl/monitor-core/structs"
+	"github.com/aidenappl/monitor-core/telemetry"
 )
 
 // NotifyError is a failed delivery, described WITHOUT the channel's destination.
@@ -249,8 +252,65 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 	if err := json.Unmarshal([]byte(channel.Config), &config); err != nil {
 		return notifyError("email", "config", fmt.Errorf("invalid email config: %w", err))
 	}
+	// A channel naming its own SMTP server always uses it: MAIL_PROVIDER only
+	// moves the server-wide mail (channels that are just {"to": ...}).
+	provider := env.MailSMTP
+	if config.SMTPHost == "" {
+		provider = env.MailProvider
+	}
 	config = withServerSMTP(config)
-	if config.SMTPHost == "" || config.To == "" {
+	if strings.TrimSpace(config.To) == "" {
+		return notifyError("email", "config", fmt.Errorf("to is required for email channels"))
+	}
+
+	m := alertMail{
+		subject:    fmt.Sprintf("[Monitor] Alert: %s", alertName),
+		html:       renderAlertEmail(alertName, message, value),
+		recipients: splitRecipients(config.To),
+		channelID:  channel.ID,
+	}
+	switch provider {
+	case env.MailCourier:
+		return n.sendCourier(config, m)
+	case env.MailBoth:
+		// SMTP delivers and decides the outcome; Courier captures the same
+		// mail in shadow mode, and its failure is only reported.
+		err := n.sendSMTP(config, m)
+		if cerr := n.sendCourier(config, m); cerr != nil {
+			telemetry.WarnErr(context.Background(), "mail.courier_shadow.failed", cerr, map[string]any{
+				"channel_id": channel.ID,
+				"reason":     "courier_refused_or_unreachable",
+				"outcome":    "the SMTP send stands; this mail is missing from Courier's shadow capture",
+			})
+		}
+		return err
+	default:
+		return n.sendSMTP(config, m)
+	}
+}
+
+// alertMail is one alert email, whichever way it is sent.
+type alertMail struct {
+	subject    string
+	html       string
+	recipients []string
+	channelID  string
+}
+
+func splitRecipients(to string) []string {
+	var out []string
+	for _, r := range strings.Split(to, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// sendSMTP is the original path: one message to all recipients over SMTP, the
+// channel's server or MON_SMTP_* (kept selectable for the 30-day fallback).
+func (n *Notifier) sendSMTP(config emailConfig, m alertMail) error {
+	if config.SMTPHost == "" {
 		return notifyError("email", "config", fmt.Errorf("smtp_host and to are required for email channels (set them on the channel, or MON_SMTP_* on the server)"))
 	}
 	if config.SMTPPort == "" {
@@ -260,14 +320,6 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 		config.FromEmail = config.SMTPUsername
 	}
 
-	subject := fmt.Sprintf("[Monitor] Alert: %s", alertName)
-	htmlBody := renderAlertEmail(alertName, message, value)
-
-	recipients := strings.Split(config.To, ",")
-	for i := range recipients {
-		recipients[i] = strings.TrimSpace(recipients[i])
-	}
-
 	from := config.FromEmail
 	if config.FromName != "" {
 		from = fmt.Sprintf("%s <%s>", config.FromName, config.FromEmail)
@@ -275,9 +327,9 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 
 	msg := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n%s",
 		from,
-		strings.Join(recipients, ", "),
-		subject,
-		htmlBody,
+		strings.Join(m.recipients, ", "),
+		m.subject,
+		m.html,
 	)
 
 	addr := config.SMTPHost + ":" + config.SMTPPort
@@ -288,11 +340,93 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 
 	// An SMTP refusal can quote a recipient address; telemetry scrubs addresses
 	// out of the error text before it ships (telemetry.scrubFreeText).
-	if err := smtp.SendMail(addr, auth, config.FromEmail, recipients, []byte(msg)); err != nil {
+	if err := smtpSendMail(addr, auth, config.FromEmail, m.recipients, []byte(msg)); err != nil {
 		return notifyError("email", "send", fmt.Errorf("email send failed: %w", err))
 	}
 
 	return nil
+}
+
+// smtpSendMail is smtp.SendMail; tests replace it.
+var smtpSendMail = smtp.SendMail
+
+// courierTimeout bounds one Courier send, retries included.
+const courierTimeout = 30 * time.Second
+
+// newCourier is the Courier client; tests replace it.
+var newCourier = func() *courier.Client {
+	return courier.New(env.CourierKey, courier.WithBaseURL(env.CourierURL), courier.WithTimeout(10*time.Second))
+}
+
+// sendCourier submits the mail to Courier (courier-go), one message per
+// recipient, from MON_COURIER_FROM (on a domain the Courier app is granted;
+// the channel's own from_email is an SMTP setting and is not used). 429 and
+// 5xx are retried inside the client with the same Idempotency-Key, so a retry
+// never sends twice.
+func (n *Notifier) sendCourier(config emailConfig, m alertMail) error {
+	if env.CourierKey == "" {
+		return notifyError("email", "courier", fmt.Errorf("MAIL_PROVIDER=%s but MONITOR_COURIER_KEY is not set", env.MailProvider))
+	}
+	fromName := config.FromName
+	if fromName == "" {
+		fromName = "Monitor"
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), courierTimeout)
+	defer cancel()
+	res, err := newCourier().Send(ctx, courier.Message{
+		From:     env.CourierFrom,
+		FromName: fromName,
+		To:       courier.To(m.recipients...),
+		Subject:  m.subject,
+		HTML:     m.html,
+		Tags:     []string{"monitor-alert"},
+		Metadata: map[string]any{"channel_id": m.channelID},
+	})
+	if err != nil {
+		return courierError(err)
+	}
+	// Some recipients suppressed (a bounce, a complaint, an unsubscribe): the
+	// rest were sent, so this is not a failure, only worth knowing.
+	for _, sm := range res.Messages {
+		if sm.Status == courier.StatusSuppressed || sm.Status == courier.StatusRejected {
+			telemetry.Warn(context.Background(), "mail.courier_recipient_skipped", map[string]any{
+				"channel_id": m.channelID,
+				"status":     sm.Status,
+				"reason":     sm.Reason,
+				"outcome":    "this recipient did not get the alert; the others did",
+			})
+		}
+	}
+	return nil
+}
+
+// courierError maps a Courier refusal to a NotifyError. The code and request
+// id are kept, never the message: it can quote recipient addresses.
+// Suppressed (every recipient) is final: retrying can't deliver it, so it is
+// its own stage, telling the operator to look at the suppression list rather
+// than at Courier's health. 429 and 5xx reach here only after the client's
+// own retries.
+func courierError(err error) error {
+	var ce *courier.Error
+	if !errors.As(err, &ce) {
+		return notifyError("email", "courier", fmt.Errorf("courier unreachable: %w", withoutURL(err)))
+	}
+	stage := "courier"
+	if errors.Is(err, courier.ErrSuppressed) {
+		stage = "suppressed"
+	}
+	return &NotifyError{ChannelType: "email", Stage: stage, Err: fmt.Errorf("courier refused the mail: %d %s (request %s): %w", ce.Status, ce.Code, ce.RequestID, errSentinel(err))}
+}
+
+// errSentinel keeps errors.Is(err, courier.ErrSuppressed) and friends working
+// through the NotifyError without carrying the message text.
+func errSentinel(err error) error {
+	for _, s := range []error{courier.ErrSuppressed, courier.ErrRateLimited, courier.ErrUnauthorized, courier.ErrValidation} {
+		if errors.Is(err, s) {
+			return s
+		}
+	}
+	return errors.New("courier error")
 }
 
 func (n *Notifier) sendPagerDuty(channel *structs.NotificationChannel, alertName, message string, value float64, action string) error {

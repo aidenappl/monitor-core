@@ -39,11 +39,28 @@ var (
 	// Server-wide SMTP for email notification channels that carry no
 	// smtp_host of their own (alerts/notifier.go). Sourced from Keyring
 	// (MON_SMTP_*); all empty means a channel must configure its own.
-	SMTPHost      string
-	SMTPPort      string
-	SMTPUsername  string
-	SMTPPassword  string
-	SMTPFrom      string
+	SMTPHost     string
+	SMTPPort     string
+	SMTPUsername string
+	SMTPPassword string
+	SMTPFrom     string
+
+	// MailProvider picks how server-wide alert mail (channels with no
+	// smtp_host of their own) is sent (APL-895): "smtp" (MON_SMTP_*, the
+	// default), "courier" (Courier via courier-go) or "both" (SMTP delivers,
+	// and the same mail is also submitted to Courier, whose app is in shadow
+	// mode: the capture shadow before cutover). An unknown value is "smtp"
+	// and MailProviderInvalid holds it for preflight.
+	MailProvider        string
+	MailProviderInvalid string
+	// CourierKey is the Courier app key (Keyring MONITOR_COURIER_KEY),
+	// CourierURL its origin (COURIER_URL, default https://courier.appleby.cloud)
+	// and CourierFrom the From for Courier mail (MON_COURIER_FROM, default
+	// MON_SMTP_FROM): it must be on a domain the Courier app is granted
+	// (appleby.cloud).
+	CourierKey    string
+	CourierURL    string
+	CourierFrom   string
 	FlushInterval time.Duration
 	QueueSize     int
 
@@ -198,6 +215,11 @@ func Load() {
 	SMTPPassword = getEnv("MON_SMTP_PASSWORD", "")
 	SMTPFrom = getEnv("MON_SMTP_FROM", "")
 
+	MailProvider, MailProviderInvalid = parseMailProvider(getEnv("MAIL_PROVIDER", "smtp"))
+	CourierKey = getEnv("MONITOR_COURIER_KEY", "")
+	CourierURL = getEnv("COURIER_URL", "https://courier.appleby.cloud")
+	CourierFrom = getEnv("MON_COURIER_FROM", SMTPFrom)
+
 	// Monitor-owned session auth (Phase 2). The dev fallbacks let build/tests run
 	// without Keyring; production sources these from Keyring (MON_JWT_SIGNING_KEY,
 	// MON_CRYPTO_KEY) injected into the environment before Load() runs.
@@ -317,6 +339,23 @@ func RequireZoneIdentity() error {
 			ZoneSlug)
 	}
 	return nil
+}
+
+// Mail providers (MAIL_PROVIDER).
+const (
+	MailSMTP    = "smtp"
+	MailCourier = "courier"
+	MailBoth    = "both"
+)
+
+// parseMailProvider returns the provider, or "smtp" and the bad value.
+func parseMailProvider(v string) (provider, invalid string) {
+	switch p := strings.ToLower(strings.TrimSpace(v)); p {
+	case MailSMTP, MailCourier, MailBoth:
+		return p, ""
+	default:
+		return MailSMTP, v
+	}
 }
 
 func getEnv(key, defaultVal string) string {
