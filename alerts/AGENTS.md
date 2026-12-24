@@ -39,7 +39,8 @@ non-empty and `Init` seeds nothing.
 | `router.go` | Given a firing/resolved alert, selects matching **notification policies** (read from MariaDB) and dispatches to their channels via the notifier. A channel id that no longer resolves is logged and skipped. |
 | `policies.go` | Only `PolicyMatchers` now — the decoded shape of a policy's `matchers` blob, which `matchPolicy` reads. The CRUD and `ReorderPolicies` are `query/notification_policies.query.go`. |
 | `service_groups.go` | Only `ResolveServiceGroups` now — the "which groups contain this service" membership test, which is a Go loop because `services` is a JSON array MariaDB cannot index into. The CRUD is `query/service_groups.query.go`. |
-| `notifier.go` | Actually sends a notification for a channel type (webhook / slack / email / pagerduty). 10s timeout. Server-wide email goes over SMTP or Courier per `MAIL_PROVIDER` (`sendSMTP`, `sendCourier`, `courierError`; root AGENTS.md §8 *Alert mail*). |
+| `notifier.go` | Actually sends a notification for a channel type (webhook / slack / email / pagerduty). 10s timeout. Server-wide email goes over SMTP or Courier per `MAIL_PROVIDER` (`sendSMTP`, `sendCourier`, `courierError`; root AGENTS.md §8 *Alert mail*). `SendAlert` is the router's entry: email channels get the whole `AlertMail`. |
+| `alert_email.go` | `AlertMail` and its Courier `generic` template data (`Data()`): brand, title by state, Details, links into monitor-web, escaping. SMTP keeps `renderAlertEmail`. |
 | `alert_hub.go` | In-memory pub/sub hub fanning state-change events out to SSE subscribers (`/v1/alerts/stream`). |
 
 ## Domain model

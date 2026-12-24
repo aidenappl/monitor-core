@@ -94,12 +94,33 @@ func (n *Notifier) Send(channel *structs.NotificationChannel, alertName, message
 	case "slack":
 		return n.sendSlack(channel, alertName, message, value)
 	case "email":
-		return n.sendEmail(channel, alertName, message, value)
+		return n.sendEmail(channel, AlertMail{RuleName: alertName, Message: message, Value: value, Status: statusOf(message), At: time.Now()})
 	case "pagerduty":
 		return n.sendPagerDuty(channel, alertName, message, value, "trigger")
 	default:
 		return fmt.Errorf("unsupported channel type: %s", channel.Type)
 	}
+}
+
+// statusOf reads firing or resolved from an evaluator message, for callers
+// that pass no AlertMail.
+func statusOf(message string) string {
+	if strings.Contains(message, "resolved") {
+		return "resolved"
+	}
+	return "firing"
+}
+
+// SendAlert dispatches a routed alert. An email channel gets the whole
+// AlertMail; every other channel gets what Send and SendResolved always did.
+func (n *Notifier) SendAlert(channel *structs.NotificationChannel, a AlertMail) error {
+	if channel.Type == "email" {
+		return n.sendEmail(channel, a)
+	}
+	if a.Status == "resolved" {
+		return n.SendResolved(channel, a.RuleName, a.Message, a.Value)
+	}
+	return n.Send(channel, a.RuleName, a.Message, a.Value)
 }
 
 // SendResolved dispatches a resolved notification (relevant for PagerDuty auto-resolve)
@@ -121,6 +142,8 @@ func (n *Notifier) SendTest(channel *structs.NotificationChannel) error {
 	switch channel.Type {
 	case "pagerduty":
 		return n.sendPagerDuty(channel, testAlert, testMessage, testValue, "trigger")
+	case "email":
+		return n.sendEmail(channel, testAlertMail(time.Now()))
 	default:
 		return n.Send(channel, testAlert, testMessage, testValue)
 	}
@@ -247,7 +270,7 @@ func withServerSMTP(c emailConfig) emailConfig {
 	return c
 }
 
-func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, message string, value float64) error {
+func (n *Notifier) sendEmail(channel *structs.NotificationChannel, a AlertMail) error {
 	var config emailConfig
 	if err := json.Unmarshal([]byte(channel.Config), &config); err != nil {
 		return notifyError("email", "config", fmt.Errorf("invalid email config: %w", err))
@@ -264,8 +287,9 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 	}
 
 	m := alertMail{
-		subject:    fmt.Sprintf("[Monitor] Alert: %s", alertName),
-		html:       renderAlertEmail(alertName, message, value),
+		subject:    fmt.Sprintf("[Monitor] Alert: %s", a.RuleName),
+		html:       renderAlertEmail(a.RuleName, a.Message, a.Value),
+		data:       a.Data(),
 		recipients: splitRecipients(config.To),
 		channelID:  channel.ID,
 	}
@@ -291,8 +315,9 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, alertName, me
 
 // alertMail is one alert email, whichever way it is sent.
 type alertMail struct {
-	subject    string
-	html       string
+	subject    string         // SMTP's subject; Courier's is in data
+	html       string         // SMTP's body, rendered locally
+	data       map[string]any // Courier's `generic` template data
 	recipients []string
 	channelID  string
 }
@@ -377,8 +402,8 @@ func (n *Notifier) sendCourier(config emailConfig, m alertMail) error {
 		From:     env.CourierFrom,
 		FromName: fromName,
 		To:       courier.To(m.recipients...),
-		Subject:  m.subject,
-		HTML:     m.html,
+		Template: "generic",
+		Data:     m.data,
 		Tags:     []string{"monitor-alert"},
 		Metadata: map[string]any{"channel_id": m.channelID},
 	})

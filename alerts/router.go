@@ -175,20 +175,13 @@ func (r *Router) Route(ctx context.Context, alertCtx *AlertContext, rule *struct
 		// own 10s timeout per send; the recover guards against a panicking
 		// notifier taking the process down.
 		status := alertCtx.Status
-		ruleName := alertCtx.RuleName
-		message := alertCtx.Message
-		value := alertCtx.Value
+		mail := alertMailFor(alertCtx, rule, time.Now())
 		ruleID, project := rule.ID, rule.Project
 		go func(ch *structs.NotificationChannel) {
 			defer telemetry.Recover(ctx, "alert-notify", "one alert notification was not sent")
 
 			start := time.Now()
-			var sendErr error
-			if status == "resolved" {
-				sendErr = r.notifier.SendResolved(ch, ruleName, message, value)
-			} else {
-				sendErr = r.notifier.Send(ch, ruleName, message, value)
-			}
+			sendErr := r.notifier.SendAlert(ch, mail)
 			// The channel's id and type, never its config: a Slack or webhook
 			// URL is the credential. NotifyError carries the destination's
 			// status code with the URL already stripped.

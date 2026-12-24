@@ -105,14 +105,15 @@ func TestMailProviderSwitch(t *testing.T) {
 				return
 			}
 			b := f.courier[0]
-			if b["from"] != "alerts@appleby.cloud" || b["from_name"] != "Monitor" || b["subject"] != "[Monitor] Alert: CPU high" {
+			if b["from"] != "alerts@appleby.cloud" || b["from_name"] != "Monitor" || b["template"] != "generic" || b["subject"] != nil || b["html"] != nil {
 				t.Errorf("courier body %v", b)
 			}
 			if to := b["to"].([]any); len(to) != 2 || to[1].(map[string]any)["email"] != "b@example.com" {
 				t.Errorf("to %v", b["to"])
 			}
-			if !strings.Contains(b["html"].(string), "cpu at 97%") || f.headers[0].Get("Idempotency-Key") == "" {
-				t.Errorf("html or idempotency key missing")
+			data := b["data"].(map[string]any)
+			if data["subject"] != "[Monitor] Alert: CPU high" || data["title"] != "CPU high is firing" || f.headers[0].Get("Idempotency-Key") == "" {
+				t.Errorf("data or idempotency key missing: %v", data)
 			}
 			if f.headers[0].Get("Authorization") != "Bearer "+env.CourierKey {
 				t.Error("key not sent")
