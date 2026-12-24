@@ -121,7 +121,8 @@ monitor-core/
     session.go             # Monitor session auth (Bearer/mon-access-token JWT) + Protected/RequireAdmin/RequireEditor/RejectPending
     csrf.go                # Double-submit CSRF (mon-csrf ↔ X-CSRF-Token); Bearer/X-Api-Key/safe-method exempt
     ingest_auth.go         # X-Api-Key auth for POST /v1/events (env master key OR ingest-scope DB key); injects the credential's project
-    query_auth.go          # X-Api-Key (admin) OR a Monitor session for /v1/* reads; injects the project EVERY read is scoped to — credential-derived for keys, a validated ?project SELECTOR for sessions (§6)
+    read_scope.go          # the read-scope allowlist (APL-1130): the only routes a `read` key may call
+    query_auth.go          # X-Api-Key (admin, or read on read_scope.go's routes) OR a Monitor session for /v1/* reads; injects the project EVERY read is scoped to — credential-derived for keys, a validated ?project SELECTOR for sessions (§6)
     role_gate.go           # requireSessionRole: the session branch of /v1 refuses pending accounts (4004) and non-editor WRITES (4003). See §6 *Roles on /v1*
     logging.go header.go   # RequestID; the ONE http.request.end event per request, the failure recorder the responder feeds, RecoverMiddleware (SSE-safe); Server header
     timeout.go             # RequestTimeout: 25s context deadline on /v1 (REQUEST_TIMEOUT), SSE streams skipped
@@ -646,7 +647,7 @@ into `access_logs` was RESTRICT and a secret that had ever been read could never
 | `sso_providers` | One configured IdP per row (see below). |
 | `oidc_sessions` | One row per signed-in browser for SSO (migration 135, go-oidc-session `sqlstore` shape), keyed by the SHA-256 of the `mon_sso_session` cookie, holding the provider's tokens AES-256-GCM-encrypted (`MON_CRYPTO_KEY`) plus `subject` and `sid` for back-channel logout. `/auth/refresh` refreshes them against the provider and deletes the row when the provider refuses. Replaced `sso_sessions`, which migration 136 dropped along with `sso_providers.introspect_url` (the admin SSO API no longer has that field). |
 | `settings` | Key/value app settings. |
-| `api_keys` | Ingest/admin API keys (`scope` = `admin`\|`ingest`). Moved here from ClickHouse. `project_id` is **`NOT NULL`, `FK → projects`** (migration 117) — the tenant binding ingestion derives an event's project from, so there is no such thing as a key that authenticates into no tenant. `UNIQUE(project_id, name)`, so each project may own a key literally called `ingest`. **`uq_api_keys_key_hash` stays GLOBALLY unique** and must never be made composite — see below. |
+| `api_keys` | Ingest/admin/read API keys (`scope` = `admin`\|`ingest`\|`read`). Moved here from ClickHouse. `project_id` is **`NOT NULL`, `FK → projects`** (migration 117) — the tenant binding ingestion derives an event's project from, so there is no such thing as a key that authenticates into no tenant. `UNIQUE(project_id, name)`, so each project may own a key literally called `ingest`. **`uq_api_keys_key_hash` stays GLOBALLY unique** and must never be made composite — see below. |
 
 **Sessions — Monitor-owned HS512 JWTs (`jwt/jwt.go`):** access token 15m, refresh token
 7d. `Claims` carries `user_id` + `type` (`access`\|`refresh`); the parser is **pinned to
@@ -689,11 +690,25 @@ with no `auth_time` claim is trusted to have honoured `prompt=login`; linking an
 | Middleware | Applies to | Accepts |
 |---|---|---|
 | `IngestAuthMiddleware` | `POST /v1/events` | env master key (`MONITOR_API_KEY`) **or** a DB **ingest-scope** key. Admin keys → `401`: they are query credentials that live in dashboards and MCP configs, and reading events does not imply permission to forge them. |
-| `QueryAuthMiddleware` | all other `/v1/*` | env master key **or** DB **admin-scope** key **or** a valid Monitor session (`mon-access-token`/Bearer). Ingest keys → `403`. Injects the project every read is scoped to: **credential-derived** for the two key branches, a validated **`?project=` selector** (defaulting to `MON_DEFAULT_PROJECT`) for a session — see §6 *The project asymmetry*. The session branch runs `requireSessionRole` between `SessionMiddleware` and the project selector — see *Roles on /v1* below. |
+| `QueryAuthMiddleware` | all other `/v1/*` | env master key **or** DB **admin-scope** key **or** DB **read-scope** key (allowlisted routes only, see below) **or** a valid Monitor session (`mon-access-token`/Bearer). Ingest keys → `403`. Injects the project every read is scoped to: **credential-derived** for the two key branches, a validated **`?project=` selector** (defaulting to `MON_DEFAULT_PROJECT`) for a session — see §6 *The project asymmetry*. The session branch runs `requireSessionRole` between `SessionMiddleware` and the project selector — see *Roles on /v1* below. |
 | `SessionMiddleware` (`Protected`) | `/auth/*`, `/admin/*` | a valid access JWT (Bearer or `mon-access-token`) → puts the user in context. `RequireAdmin`/`RequireEditor`/`RejectPending` gate on `role`. **Resolves the user two ways** — control plane reads the live row (`Active`); a zone builds it from the token's claims. SSO liveness is enforced at `/auth/refresh` (the refresh gate), not per request. See *Zone session trust* below. |
 | `CSRFMiddleware` (global) | all unsafe methods | `mon-csrf` cookie == `X-CSRF-Token` header (constant-time). Safe methods, Bearer clients, `X-Api-Key` clients, and `/auth/{login,register,refresh}` + SSO callbacks are exempt. |
 | `RequestTimeout(REQUEST_TIMEOUT)` | `/v1` subrouter, after `QueryAuthMiddleware` | not auth — derives the request context with a **25s** deadline, so a ClickHouse query started from `r.Context()` is cancelled before the server's 30s `WriteTimeout` gives up on the response. **Skips `/v1/events/stream` and `/v1/alerts/stream` by path.** A context deadline, never `http.TimeoutHandler` (which buffers and hides `http.Flusher`). |
 | `GzipMiddleware` | `/v1` subrouter, innermost | not auth — gzips a response only when the request accepts gzip, the method is not `HEAD`, the path is not one of the two SSE streams and not `POST /v1/api-keys` (freshly minted secret — BREACH), the handler set `Content-Type: application/json` and no `Content-Encoding`, the status is not 204/304/206, and the body reaches **1 KB** (`GZIP_MIN_SIZE`). When it compresses it deletes any handler `Content-Length` and adds `Vary: Accept-Encoding`. The wrapper implements `Flush` (an early flush of a sub-1 KB body abandons compression) and `Unwrap`. **Never on the root router** — `/auth/*`, the SSO icon, ingest, probes and the webhook are deliberately outside it. |
+
+**API key scopes** (`structs.Scope`, `api_keys.scope` is a plain `VARCHAR(20)`, no constraint):
+`admin` (every `/v1` route, its own project), `ingest` (`POST /v1/events` only) and **`read`**
+(APL-1130: query-only, for agent runners). A read key reads its own project like an admin key,
+but only the `(method, route template)` pairs on `readScopeRoutes` in
+`middleware/read_scope.go`: monitor-mcp's read tools (events, labels and data keys, analytics,
+timeseries, compare, topn, gauge, issues and their events/timeline/history/links, alert rules
+and history, service repos and groups) plus dashboards and views. Everything else is `403`
+before any handler runs: every write, all of `/v1/api-keys`, notification channels and policies
+(they can carry webhook secrets), the SSE streams, and any route added later until it is
+allowlisted. `router_read_scope_test.go` pins the allowlist to the real route table (every entry
+exists; none is under `/v1/api-keys`; no PUT, PATCH or DELETE). An **empty** stored scope still
+means `admin` (keys older than the column); any other unknown value is **skipped** by the
+validation cache rather than promoted to admin.
 
 Both `X-Api-Key` middlewares compare the env master key with `subtle.ConstantTimeCompare` via
 the shared `middleware.matchesEnvMasterKey`, which also refuses an empty key on both sides —
