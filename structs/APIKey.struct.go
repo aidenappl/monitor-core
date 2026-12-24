@@ -8,7 +8,16 @@ type Scope string
 const (
 	ScopeAdmin  Scope = "admin"  // Full read/write access to all routes
 	ScopeIngest Scope = "ingest" // Write-only access to /v1/events ingest
+	// ScopeRead is query-only (APL-1130): the read routes on
+	// middleware.readScopeRoutes and nothing else, so an agent runner can read
+	// issues and events without being able to resolve, edit or mint anything.
+	ScopeRead Scope = "read"
 )
+
+// Valid reports whether s is a scope a key may be created with or stored as.
+func (s Scope) Valid() bool {
+	return s == ScopeAdmin || s == ScopeIngest || s == ScopeRead
+}
 
 // APIKey is a stored ingest/admin credential. Lives in MariaDB (api_keys).
 // KeyHash is never serialized to API responses.

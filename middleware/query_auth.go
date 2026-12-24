@@ -67,8 +67,25 @@ func QueryAuthMiddleware(next http.Handler) http.Handler {
 			// verbs (query vs. ingest), never over tenants. The selector is
 			// ignored here too, for the reason above — this is a real boundary
 			// and a request-supplied slug must never be able to move it.
-			identity, ok := apikeys.ValidateWithIdentity(key)
+			identity, ok := validateKey(key)
 			if ok && identity.Scope == apikeys.ScopeAdmin {
+				Annotate(w, map[string]any{"auth": "api_key", "key_id": identity.ID, "project": identity.ProjectSlug})
+				ctx := WithActor(r.Context(), structs.APIKeyActor(identity.ID, identity.Name))
+				ctx = scope.WithProject(ctx, identity.ProjectSlug)
+				next.ServeHTTP(w, r.WithContext(ctx))
+				return
+			}
+			// Read keys (APL-1130): same tenant binding as admin, but only the
+			// routes on readScopeRoutes. Everything else — every write, and
+			// all of /v1/api-keys — is 403, decided here before any handler.
+			if ok && identity.Scope == apikeys.ScopeRead {
+				if !readScopeAllows(r) {
+					RecordFailure(w, http.StatusForbidden, "read keys cannot use this route", nil, map[string]any{
+						"auth": "api_key", "key_id": identity.ID, "reason": "wrong_scope",
+					})
+					http.Error(w, "Forbidden: read keys can only query", http.StatusForbidden)
+					return
+				}
 				Annotate(w, map[string]any{"auth": "api_key", "key_id": identity.ID, "project": identity.ProjectSlug})
 				ctx := WithActor(r.Context(), structs.APIKeyActor(identity.ID, identity.Name))
 				ctx = scope.WithProject(ctx, identity.ProjectSlug)
@@ -133,6 +150,11 @@ const PROJECT_SELECTOR_PARAM = "project"
 // server trusting a client-supplied slug during exactly the window in which it
 // knows least about the registry.
 var projectSelectable = registry.HasActiveProject
+
+// validateKey resolves a stored API key. apikeys.ValidateWithIdentity in
+// production; a var only so this package's tests can seed a key of each scope
+// without a live MariaDB, exactly as projectSelectable is.
+var validateKey = apikeys.ValidateWithIdentity
 
 // withSessionProject resolves the project a logged-in human is reading: the
 // explicit selection on the request when there is one, the install's default

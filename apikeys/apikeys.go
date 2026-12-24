@@ -38,7 +38,7 @@ var (
 	// Before it existed an over-long name reached MariaDB and came back as
 	// errno 1406 ("Data too long"), which the routes answered as a 500.
 	ErrInvalidKeyName = errors.New("invalid api key name")
-	// ErrInvalidScope means the scope is neither admin nor ingest.
+	// ErrInvalidScope means the scope is not admin, ingest or read.
 	ErrInvalidScope = errors.New("invalid api key scope")
 )
 
@@ -91,6 +91,7 @@ type Scope = structs.Scope
 const (
 	ScopeAdmin  = structs.ScopeAdmin
 	ScopeIngest = structs.ScopeIngest
+	ScopeRead   = structs.ScopeRead
 )
 
 type APIKey = structs.APIKey
@@ -223,8 +224,14 @@ func refreshCache() error {
 	newCache := make(map[string]cachedKey)
 	for _, k := range keys {
 		s := k.Scope
-		if s != ScopeAdmin && s != ScopeIngest {
-			s = ScopeAdmin // backward compat for keys without scope
+		// Only an EMPTY scope (keys from before the column) means admin. Any
+		// other unknown value is refused rather than promoted: "read" was
+		// once one of those, and promoting it would have turned a query-only
+		// key into an admin one (APL-1130).
+		if s == "" {
+			s = ScopeAdmin
+		} else if !s.Valid() {
+			continue
 		}
 		newCache[k.KeyHash] = cachedKey{
 			ID:          k.ID,
@@ -304,8 +311,8 @@ func Create(ctx context.Context, name string, scope Scope, projectSlug string) (
 	if err != nil {
 		return nil, err
 	}
-	if scope != ScopeAdmin && scope != ScopeIngest {
-		return nil, validationError{ErrInvalidScope, "scope must be 'admin' or 'ingest'"}
+	if !scope.Valid() {
+		return nil, validationError{ErrInvalidScope, "scope must be 'admin', 'ingest' or 'read'"}
 	}
 
 	project, err := resolveProject(ctx, projectSlug)
@@ -452,7 +459,7 @@ func List(ctx context.Context) ([]APIKey, error) {
 		return nil, fmt.Errorf("failed to list api keys: %w", err)
 	}
 	for i := range keys {
-		if keys[i].Scope != ScopeAdmin && keys[i].Scope != ScopeIngest {
+		if keys[i].Scope == "" {
 			keys[i].Scope = ScopeAdmin
 		}
 	}
