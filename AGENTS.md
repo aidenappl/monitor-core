@@ -2599,6 +2599,20 @@ Env (all read once at boot):
 | `MON_COURIER_FROM` | stack env | Courier's From. It must be on a domain the Courier app is granted (`appleby.cloud`). When empty it falls back to `MON_SMTP_FROM`. The channel's own `from_email` is an SMTP setting and is not used. `from_name` is used, defaulting to "Monitor". |
 | `COURIER_URL` | stack env, optional | Default `https://courier.appleby.cloud`. |
 
+What Courier is sent: the org template `generic` (org appleby) with structured data from
+`AlertMail.Data()` in `alerts/alert_email.go`, never HTML. The router builds an `AlertMail` from the
+alert context and its rule (`alertMailFor`) and calls `Notifier.SendAlert`, which gives email channels
+the whole thing and every other channel the same name, message and value as before. The data carries
+the appleby.cloud brand (logo `https://courier.appleby.cloud/email/monitor.png`, served by
+courier-web), a title with the state ("CPU high is firing", "CPU high resolved"; subject
+`[Monitor] Alert: …`, `[Monitor] Resolved: …`), a Details section (service, metric, value,
+threshold, window, for, priority, environment, zone, time), "Open in Monitor" to the rule's history
+(`MON_WEB_URL/<zone>/alerts?tab=history&rule=<id>`), "View alert rule" as the secondary
+(`?q=<name>`), `hide_unsubscribe`, and a footer link to `/<zone>/notifications`. A channel's *Test*
+button sends `testAlertMail`. Every dynamic value is HTML-escaped (body and sections are raw HTML in the
+template). **SMTP is unchanged**: it still renders `renderAlertEmail` locally with the old subject.
+Monitor sends no issue or regression mail; only alert rules notify.
+
 How Courier sends behave:
 
 - Courier sends one message per recipient, where SMTP sends one message to all of them.
@@ -2614,7 +2628,7 @@ How Courier errors map:
 **Cutover runbook.** The orchestrator or Aiden does this; Lattice stack env and Keyring grants are never changed from a PR.
 
 1. **Grant** Keyring `MONITOR_COURIER_KEY` to each zone's monitor-core token. Set `MON_COURIER_FROM` (e.g. `Monitor <alerts@appleby.cloud>`) and `MAIL_PROVIDER=both`, then redeploy.
-2. **Capture shadow (1 day):** SMTP keeps delivering. Check that each alert email appears in Courier under app `monitor` as `shadowed`, with the same recipients and subject, and that Monitor shows no `mail.courier_shadow.failed`. Send a test from a channel's *Test* button to force one.
+2. **Capture shadow (1 day):** SMTP keeps delivering. Check that each alert email appears in Courier under app `monitor` as `shadowed`, with the same recipients (the Courier copy uses the `generic` template, so it looks different from the SMTP mail), and that Monitor shows no `mail.courier_shadow.failed`. Send a test from a channel's *Test* button to force one.
 3. **Go live:** switch the Courier app `monitor` to live mode, then set `MAIL_PROVIDER=courier` and redeploy. Watch `alert.notify.failed` with `channel_type=email`, and Courier's delivery events.
 4. **Fallback (30 days):** keep `MON_SMTP_*` in Keyring and the SMTP code in place.
 
