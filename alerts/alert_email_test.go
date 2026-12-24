@@ -42,9 +42,16 @@ func TestAlertMailData(t *testing.T) {
 					t.Errorf("%s not https: %s", k, v)
 				}
 			}
+			// body and footer_text are raw HTML in the template; facts are
+			// escaped by it.
 			raw := d["body"].(string) + d["footer_text"].(string)
-			for _, s := range d["sections"].([]map[string]any) {
-				raw += s["body"].(string)
+			if fs, ok := d["facts"].([]map[string]any); !ok || len(fs) == 0 {
+				t.Error("no facts")
+			}
+			switch d["status"] {
+			case "error", "warning", "info", "success":
+			default:
+				t.Errorf("status %v", d["status"])
 			}
 			if strings.Contains(raw, "<script") || strings.Contains(raw, "<img") {
 				t.Errorf("unescaped input: %s", raw)
@@ -55,7 +62,12 @@ func TestAlertMailData(t *testing.T) {
 
 func TestAlertMailWording(t *testing.T) {
 	m := sampleMails("API errors")
-	if got := m["firing"].Data(); got["title"] != "API errors is firing" || got["secondary_button_url"] == nil || !strings.Contains(got["sections"].([]map[string]any)[0]["body"].(string), "above 50") {
+	got := m["firing"].Data()
+	threshold := false
+	for _, f := range got["facts"].([]map[string]any) {
+		threshold = threshold || f["label"] == "Threshold" && f["value"] == "above 50"
+	}
+	if got["title"] != "API errors is firing" || got["secondary_button_url"] == nil || !threshold {
 		t.Errorf("firing: %v", got)
 	}
 	if got := m["resolved"].Data(); got["title"] != "API errors resolved" || got["subject"] != "[Monitor] Resolved: API errors" {
@@ -63,6 +75,22 @@ func TestAlertMailWording(t *testing.T) {
 	}
 	if got := m["test"].Data(); got["subject"] != "[Monitor] Test alert" {
 		t.Errorf("test: %v", got)
+	}
+	for _, c := range []struct {
+		mail          AlertMail
+		status, label string
+	}{
+		{AlertMail{Status: "firing", Priority: "P0"}, "error", "Firing"},
+		{AlertMail{Status: "firing", Priority: "P1"}, "error", "Firing"},
+		{AlertMail{Status: "firing", Priority: "P2"}, "warning", "Firing"},
+		{AlertMail{Status: "firing", Priority: "P3"}, "warning", "Firing"},
+		{AlertMail{Status: "firing"}, "error", "Firing"},
+		{AlertMail{Status: "resolved", Priority: "P0"}, "success", "Resolved"},
+		{AlertMail{Test: true}, "info", "Test"},
+	} {
+		if s, l := c.mail.tone(); s != c.status || l != c.label {
+			t.Errorf("tone %+v: %s %s", c.mail, s, l)
+		}
 	}
 	if statusOf("Alert 'x' has resolved: value 1") != "resolved" || statusOf("Alert 'x' is firing") != "firing" {
 		t.Error("statusOf")
