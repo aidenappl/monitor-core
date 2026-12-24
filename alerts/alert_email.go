@@ -131,8 +131,23 @@ func (a AlertMail) metricText() string {
 	return a.Metric + " of " + a.Field
 }
 
-// Data is the `generic` template data. Every dynamic value is escaped: body
-// and section bodies are raw HTML in the template.
+// tone is the generic template's status colour and pill text: a firing P0 or
+// P1 alert is red, any other firing alert amber, a resolved one green, the
+// channel test blue.
+func (a AlertMail) tone() (status, label string) {
+	switch {
+	case a.Test:
+		return "info", "Test"
+	case a.Status == "resolved":
+		return "success", "Resolved"
+	case a.Priority == "P2" || a.Priority == "P3":
+		return "warning", "Firing"
+	}
+	return "error", "Firing"
+}
+
+// Data is the `generic` template data. body is raw HTML in the template, so
+// its values are escaped here; facts are text the template escapes.
 func (a AlertMail) Data() map[string]any {
 	d := make(map[string]any, len(brand)+14)
 	for k, v := range brand {
@@ -144,12 +159,13 @@ func (a AlertMail) Data() map[string]any {
 	d["subject"] = a.Subject()
 	d["hide_unsubscribe"] = true
 	d["footer_text"] = `You get this because a Monitor notification channel sends to this address. <a href="` + base + "/" + zone + `/notifications" style="color:inherit;text-decoration:underline">Manage notification channels</a>.`
+	d["status"], d["status_label"] = a.tone()
 
 	if a.Test {
 		d["title"] = "Your alert channel works"
 		d["preheader"] = "Alerts sent to this channel will reach this address."
 		d["body"] = "<p>This is a test from Monitor. If you can read it, this email channel is set up correctly and alerts routed to it will arrive here.</p>"
-		d["sections"] = []map[string]any{{"heading": "Details", "body": facts([][2]string{{"Zone", env.ZoneSlug}, {"Sent", when(a.At)}})}}
+		d["facts"] = facts([][2]string{{"Zone", env.ZoneSlug}, {"Sent", when(a.At)}})
 		d["action_button_url"] = base + "/" + zone + "/notifications"
 		d["action_button_text"] = "Open notification channels"
 		return d
@@ -205,7 +221,7 @@ func (a AlertMail) Data() map[string]any {
 		}
 		d["body"] = "<p>The alert <strong>" + name + "</strong> crossed its threshold. Monitor emails again when it resolves.</p>"
 	}
-	d["sections"] = []map[string]any{{"heading": "Details", "body": facts(details)}}
+	d["facts"] = facts(details)
 
 	alerts := base + "/" + zone + "/alerts"
 	if a.RuleID != "" {
@@ -219,16 +235,13 @@ func (a AlertMail) Data() map[string]any {
 	return d
 }
 
-// facts renders labelled details as escaped HTML lines.
-func facts(fs [][2]string) string {
-	var b strings.Builder
-	for i, f := range fs {
-		if i > 0 {
-			b.WriteString("<br>")
-		}
-		fmt.Fprintf(&b, "<strong>%s:</strong> %s", html.EscapeString(f[0]), html.EscapeString(f[1]))
+// facts is the generic template's facts panel: [{label, value}], plain text.
+func facts(fs [][2]string) []map[string]any {
+	out := make([]map[string]any, 0, len(fs))
+	for _, f := range fs {
+		out = append(out, map[string]any{"label": f[0], "value": f[1]})
 	}
-	return b.String()
+	return out
 }
 
 // when formats a time for a fact.
