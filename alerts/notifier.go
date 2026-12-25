@@ -3,6 +3,7 @@ package alerts
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,11 @@ type NotifyError struct {
 	ChannelType string
 	Stage       string // config | request | response | send
 	StatusCode  int    // the destination's HTTP status; 0 when it never answered
-	Err         error
+	// Retryable marks a refusal the sender knows to be temporary when the
+	// error chain alone cannot say so (Courier's 429/5xx are reduced to a
+	// sentinel to keep its message out). IsTransient reads it.
+	Retryable bool
+	Err       error
 }
 
 func (e *NotifyError) Error() string {
@@ -296,6 +301,8 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, a AlertMail) 
 	switch provider {
 	case env.MailCourier:
 		return n.sendCourier(config, m)
+	case env.MailSMTP:
+		return n.sendSMTPWithFallback(config, m)
 	case env.MailBoth:
 		// SMTP delivers and decides the outcome; Courier captures the same
 		// mail in shadow mode, and its failure is only reported.
@@ -311,6 +318,39 @@ func (n *Notifier) sendEmail(channel *structs.NotificationChannel, a AlertMail) 
 	default:
 		return n.sendSMTP(config, m)
 	}
+}
+
+// sendSMTPWithFallback is server-wide SMTP mail under MAIL_PROVIDER=smtp. When
+// the SMTP send fails TEMPORARILY (the 20-21 Dec 2026 failures: Docker's
+// resolver answering "server misbehaving" for smtp.gmail.com, and a Gmail 451)
+// and MAIL_FALLBACK=courier, the same mail goes through Courier's HTTP API
+// instead, which depends on neither Gmail nor SMTP. A permanent SMTP refusal
+// (5xx, bad credentials) does not fall back: it is a configuration fault that
+// should surface, not be papered over. When Courier fails too, the SMTP error
+// is what is returned — it is the primary path and decides whether to retry.
+func (n *Notifier) sendSMTPWithFallback(config emailConfig, m alertMail) error {
+	err := n.sendSMTP(config, m)
+	if err == nil || env.MailFallback != env.MailFallbackCourier || env.CourierKey == "" || !IsTransient(err) {
+		return err
+	}
+	cerr := n.sendCourier(config, m)
+	if cerr != nil {
+		telemetry.WarnErr(context.Background(), "mail.fallback.failed", cerr, map[string]any{
+			"channel_id": m.channelID,
+			"primary":    "smtp",
+			"fallback":   "courier",
+			"outcome":    "neither SMTP nor Courier took the mail; the send is retried",
+		})
+		return err
+	}
+	telemetry.WarnCoalesced(context.Background(), "mail.fallback.used:"+m.channelID, "mail.fallback.used", err, map[string]any{
+		"channel_id": m.channelID,
+		"primary":    "smtp",
+		"fallback":   "courier",
+		"reason":     "smtp_temporary_failure",
+		"outcome":    "the alert mail was sent through Courier instead of SMTP",
+	})
+	return nil
 }
 
 // alertMail is one alert email, whichever way it is sent.
@@ -372,8 +412,72 @@ func (n *Notifier) sendSMTP(config emailConfig, m alertMail) error {
 	return nil
 }
 
-// smtpSendMail is smtp.SendMail; tests replace it.
-var smtpSendMail = smtp.SendMail
+// smtpSendMail sends one SMTP message; tests replace it.
+var smtpSendMail = sendMailWithTimeout
+
+// SMTP_DIAL_TIMEOUT bounds connecting to the SMTP server (DNS included) and
+// SMTP_SEND_TIMEOUT the whole conversation. smtp.SendMail has neither: a
+// server that accepted the connection and went quiet held the send goroutine
+// — and now the outbox row's lease — forever.
+const (
+	SMTP_DIAL_TIMEOUT = 10 * time.Second
+	SMTP_SEND_TIMEOUT = 30 * time.Second
+)
+
+// sendMailWithTimeout is smtp.SendMail (STARTTLS when offered, AUTH when a
+// credential is given) with a dial timeout and a deadline on the connection.
+func sendMailWithTimeout(addr string, a smtp.Auth, from string, to []string, msg []byte) error {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("tcp", addr, SMTP_DIAL_TIMEOUT)
+	if err != nil {
+		return err
+	}
+	if err := conn.SetDeadline(time.Now().Add(SMTP_SEND_TIMEOUT)); err != nil {
+		conn.Close()
+		return err
+	}
+	c, err := smtp.NewClient(conn, host)
+	if err != nil {
+		conn.Close()
+		return err
+	}
+	defer c.Close()
+	if ok, _ := c.Extension("STARTTLS"); ok {
+		if err := c.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return err
+		}
+	}
+	if a != nil {
+		if ok, _ := c.Extension("AUTH"); !ok {
+			return errors.New("smtp: server doesn't support AUTH")
+		}
+		if err := c.Auth(a); err != nil {
+			return err
+		}
+	}
+	if err := c.Mail(from); err != nil {
+		return err
+	}
+	for _, addr := range to {
+		if err := c.Rcpt(addr); err != nil {
+			return err
+		}
+	}
+	w, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := w.Write(msg); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
+}
 
 // courierTimeout bounds one Courier send, retries included.
 const courierTimeout = 30 * time.Second
@@ -440,7 +544,8 @@ func courierError(err error) error {
 	if errors.Is(err, courier.ErrSuppressed) {
 		stage = "suppressed"
 	}
-	return &NotifyError{ChannelType: "email", Stage: stage, Err: fmt.Errorf("courier refused the mail: %d %s (request %s): %w", ce.Status, ce.Code, ce.RequestID, errSentinel(err))}
+	retryable := ce.Status == http.StatusTooManyRequests || ce.Status >= 500
+	return &NotifyError{ChannelType: "email", Stage: stage, Retryable: retryable, Err: fmt.Errorf("courier refused the mail: %d %s (request %s): %w", ce.Status, ce.Code, ce.RequestID, errSentinel(err))}
 }
 
 // errSentinel keeps errors.Is(err, courier.ErrSuppressed) and friends working

@@ -58,11 +58,17 @@ var (
 	// and CourierFrom the From for Courier mail (MON_COURIER_FROM, default
 	// MON_SMTP_FROM): it must be on a domain the Courier app is granted
 	// (appleby.cloud).
-	CourierKey    string
-	CourierURL    string
-	CourierFrom   string
-	FlushInterval time.Duration
-	QueueSize     int
+	CourierKey  string
+	CourierURL  string
+	CourierFrom string
+	// MailFallback (MAIL_FALLBACK) is where server-wide SMTP mail goes when
+	// the SMTP send fails with a TEMPORARY error (DNS, timeout, a 4xx reply):
+	// "none" (the default) or "courier". Only meaningful with
+	// MAIL_PROVIDER=smtp. MailFallbackInvalid holds a bad value for preflight.
+	MailFallback        string
+	MailFallbackInvalid string
+	FlushInterval       time.Duration
+	QueueSize           int
 
 	// Monitor-owned session auth (Phase 2).
 	// JWTSigningKey signs Monitor's own HS512 access/refresh JWTs.
@@ -219,6 +225,7 @@ func Load() {
 	CourierKey = getEnv("MONITOR_COURIER_KEY", "")
 	CourierURL = getEnv("COURIER_URL", "https://courier.appleby.cloud")
 	CourierFrom = getEnv("MON_COURIER_FROM", SMTPFrom)
+	MailFallback, MailFallbackInvalid = parseMailFallback(getEnv("MAIL_FALLBACK", MailFallbackNone))
 
 	// Monitor-owned session auth (Phase 2). The dev fallbacks let build/tests run
 	// without Keyring; production sources these from Keyring (MON_JWT_SIGNING_KEY,
@@ -347,6 +354,24 @@ const (
 	MailCourier = "courier"
 	MailBoth    = "both"
 )
+
+// Mail fallbacks (MAIL_FALLBACK).
+const (
+	MailFallbackNone    = "none"
+	MailFallbackCourier = "courier"
+)
+
+// parseMailFallback returns the fallback, or "none" and the bad value.
+func parseMailFallback(v string) (fallback, invalid string) {
+	switch f := strings.ToLower(strings.TrimSpace(v)); f {
+	case MailFallbackNone, "":
+		return MailFallbackNone, ""
+	case MailFallbackCourier:
+		return f, ""
+	default:
+		return MailFallbackNone, v
+	}
+}
 
 // parseMailProvider returns the provider, or "smtp" and the bad value.
 func parseMailProvider(v string) (provider, invalid string) {

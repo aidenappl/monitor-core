@@ -109,6 +109,22 @@ func mailConfig() []Check {
 			Remedy:   "Set MAIL_PROVIDER to smtp, courier or both (AGENTS.md \"Alert mail\").",
 		})
 	}
+	if env.MailFallbackInvalid != "" {
+		checks = append(checks, Check{
+			Name:     "mail.fallback",
+			Severity: Warn,
+			Detail:   fmt.Sprintf("MAIL_FALLBACK=%q is not none or courier, so a failed SMTP send has no fallback.", env.MailFallbackInvalid),
+			Remedy:   "Set MAIL_FALLBACK to none or courier (AGENTS.md \"Alert delivery\").",
+		})
+	}
+	if env.MailFallback == env.MailFallbackCourier && env.MailProvider == env.MailSMTP && env.CourierKey == "" {
+		checks = append(checks, Check{
+			Name:     "mail.fallback_key",
+			Severity: Warn,
+			Detail:   "MAIL_FALLBACK=courier but MONITOR_COURIER_KEY is empty, so a failed SMTP send is not retried through Courier.",
+			Remedy:   "Grant Keyring MONITOR_COURIER_KEY to this zone's monitor-core token, or unset MAIL_FALLBACK.",
+		})
+	}
 	if env.MailProvider != env.MailSMTP {
 		if env.CourierKey == "" {
 			checks = append(checks, Check{
