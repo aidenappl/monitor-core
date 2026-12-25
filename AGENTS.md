@@ -147,7 +147,7 @@ monitor-core/
   apikeys/                 # API-key cache (backed by MariaDB, was ClickHouse) + a 30s background refresher
   probe/zone.go            # Zone reachability probe: GET {query_url}/health + /ready, compares the zone the far end REPORTS against the slug the registry expected, returns a structs.ZoneReachability. 3s total budget (probe.ZONE_PROBE_TIMEOUT); writes nothing itself
   registry/registry.go     # Tenancy-registry cache: this install's zone + its active projects, same 30s ticker shape as apikeys — what a session's ?project selector is validated against
-  alerts/ issues/          # Subsystems (each Init()s from main.go). alerts/ keeps only what did not move to MariaDB: the evaluator, router, notifier, hub, and the ClickHouse alert_states/alert_history (both created by migrations/007, not by Init)
+  alerts/ issues/          # Subsystems (each Init()s from main.go). alerts/ keeps only what did not move to MariaDB: the evaluator, router, notifier, delivery (retry + outbox worker), hub, and the ClickHouse alert_states/alert_history (both created by migrations/007, not by Init)
   dashboards/ views/       # EMPTY — their tables moved to MariaDB (123/124); the files are tombstones that say where everything went
   cutover/config.go        # One-time ClickHouse → MariaDB copy for the six config tables (`monitor-core backfill-config`). Its own package so it can be deleted whole
   cutover/guard.go         # Boot refusal when that copy has not run — the only thing that makes a mis-ordered cutover loud (§8)
@@ -323,6 +323,14 @@ go run . backfill-config   # legacy ClickHouse config  → monitor.alert_rules,
   - `alerts/router_test.go` — that a rule's own `notification_channel_ids` fallback is
     consulted when, and only when, no policy matched. The enabled-empty-policy case is the
     live defect reproduced; the disabled case is the fix.
+  - `alerts/delivery_test.go`, `alerts/notifier_fallback_test.go`,
+    `query/notification_outbox_query_test.go` — resilient delivery (§8 *Alert delivery*):
+    the two 20-21 Dec failure shapes (DNS `server misbehaving`, SMTP 451) classify as
+    transient and SMTP 5xx/HTTP 4xx/config do not; the outbox row is written leased BEFORE
+    the first send and deleted after it; what still fails is rescheduled, what is permanent
+    is failed; a resolution queues behind a pending firing; the worker's claim is a
+    conditional `UPDATE`; the attempt and age budgets end retrying; `MAIL_FALLBACK=courier`
+    fires on temporary SMTP failures only.
   - `alerts/alert_hub_test.go` and `routes/alerts_test.go` — that the alert SSE tail
     delivers only within a project (via `scope.Matches`, including the empty-stamp
     transition arm) and that the handler refuses a request with no project *before*
@@ -1665,6 +1673,7 @@ migrations 119-124 — every alerting and dashboard setting.
 | `monitor.issues`, `issue_timeline`, `issue_links` | MariaDB | triage state, uniqueness, FKs (111-114) |
 | `monitor.service_repos` | MariaDB | explicit mapping (115), keyed `(project, service)` since 133 |
 | `monitor.alert_rules`, `notification_channels`, `notification_policies`, `service_groups` | MariaDB | alerting configuration (119-122), project-scoped (127-130); channel config is **encrypted at rest and never served** (126) |
+| `monitor.notification_outbox` | MariaDB | undelivered alert notifications (140): a work queue with leases and a retry schedule, which needs row locking and conditional updates — never a fact. Rows are deleted on delivery; `failed` rows are kept 30 days. §8 *Alert delivery* |
 | `monitor.dashboards`, `monitor.saved_views` | MariaDB | saved UI state (123-124), project-scoped (131-132); `saved_views`' page index became `(project, page)`; dashboards carry an optimistic-concurrency `version` (139) |
 | `monitor_auth.*` | MariaDB | identity + tenancy (100-109, 116-117) |
 
@@ -1918,6 +1927,9 @@ API-key refresher starts in every role, because both planes authenticate API key
   hub, routes notifications through policies. The window rules, alert types
   (`threshold`/`absence`/`rate_change`) and the pointer-field `UpdateRuleRequest` contract
   are documented in `alerts/AGENTS.md`.
+- **Notification outbox worker** (data plane, beside the evaluator) — `alerts.Delivery.RunOutbox`:
+  once at boot, then every 30s, re-sends due rows of `monitor.notification_outbox`; prunes
+  `failed` rows older than 30 days about hourly. See §8 *Alert delivery*.
 - **API-key cache refresher** — `CACHE_REFRESH_INTERVAL` (30s) ticker started by
   `apikeys.Init`; re-reads `api_keys` from MariaDB so revocation propagates (§5).
 
@@ -2167,8 +2179,12 @@ past-tense verb (`issue.created`, `alert.fired`).
 | `alert.route.failed` | error, coalesced per rule | policies could not be read — nothing notified | rule_id, project, alert_status |
 | `alert.route.unmatched`, `alert.route.groups.failed`, `alert.channel.missing`, `alert.policy.invalid` | warn, coalesced | routing degraded | rule_id, channel_id, policy_id, column |
 | `alert.channel.load.failed` | error, coalesced per channel | a channel could not be loaded | channel_id, rule_id, project |
-| `alert.notify.failed` | error, coalesced per channel | delivery failed — alert not delivered there | channel_id, channel_type, status_code, stage, timed_out, rule_id, duration_ms |
-| `alert.notify.sent` | debug | delivery succeeded | channel_id, channel_type, rule_id |
+| `alert.notify.failed` | error, coalesced per channel | a notification is LOST: a permanent failure, the outbox's retry budget spent, the channel deleted, or every attempt failed with the outbox unavailable | channel_id, channel_type, status_code, stage, timed_out, rule_id, attempts, duration_ms, reason (`permanent_failure` / `retries_exhausted` / `channel_deleted` / `delivery_failed_no_outbox`) |
+| `alert.notify.deferred` | warn, coalesced per channel | a temporary failure survived the in-process retries; the notification waits in the outbox | channel_id, channel_type, rule_id, attempts, retry_at |
+| `alert.notify.recovered` | info | delivered after at least one failed attempt | channel_id, channel_type, rule_id, attempts, via (`in_process_retry` / `outbox`), delay_ms |
+| `alert.notify.sent` / `alert.notify.queued` | debug | delivered on the first attempt / queued behind an older pending notification for the same channel and rule | channel_id, channel_type, rule_id |
+| `alert.outbox.enqueue.failed`, `.delete.failed`, `.reschedule.failed`, `.fail.failed`, `.list.failed`, `.prune.failed` | warn (list: error), coalesced | the outbox's MariaDB I/O failed | dependency, outcome |
+| `mail.fallback.used` / `mail.fallback.failed` | warn (used: coalesced per channel) | `MAIL_FALLBACK=courier` sent a temporarily failed SMTP mail through Courier / Courier failed too | channel_id, primary, fallback |
 | `alert_rule.created`/`.updated`/`.deleted`, `alert_rule.state.cleanup.failed` | info / warn | a rule changed | rule_id, project, rule_type |
 | `notification_channel.created`/`.deleted` | info | a channel changed (id and type only) | channel_id, channel_type, project |
 | `notification_channel.test.record.failed` | warn | a channel test ran but its outcome could not be stored in `last_test_*` | channel_id, channel_type, project |
@@ -2649,6 +2665,57 @@ How Courier errors map:
 
 **Rollback:** set `MAIL_PROVIDER=smtp` and redeploy. It is one variable, and nothing else changes. Remove the SMTP path and `MON_SMTP_*` only after the 30 days, in a separate change.
 
+### Alert delivery: retry, outbox, fallback
+
+On 20-21 Dec 2026 ten `alert.notify.failed` events lost alerts: SMTP to `smtp.gmail.com`
+failed with `server misbehaving` from Docker's embedded resolver (127.0.0.11) and once with a
+Gmail `451`. A send was one attempt on a goroutine, so a DNS blip lost the alert and a restart
+lost anything in flight. `alerts/delivery.go` now gives every routed notification three
+layers (the channel *Test* button is unchanged: one synchronous attempt).
+
+1. **In-process retry.** `IsTransient` decides what is worth retrying: DNS failures other than
+   NXDOMAIN, timeouts, refused/reset connections, **SMTP 4xx** (421/450/451/452), HTTP
+   408/429/5xx, and Courier 429/5xx (`NotifyError.Retryable`). Config errors, HTTP 4xx, SMTP
+   5xx, TLS failures and an all-suppressed Courier send are permanent. Up to `SEND_ATTEMPTS`
+   (3), backing off 2s then 4s (`SEND_RETRY_BASE`, capped at `SEND_RETRY_MAX` 30s). SMTP sends
+   are now bounded (`SMTP_DIAL_TIMEOUT` 10s, `SMTP_SEND_TIMEOUT` 30s); `smtp.SendMail` had none.
+2. **Durable outbox** (`monitor.notification_outbox`, migration 140). The router writes the
+   row **before** the first attempt, leased for `OUTBOX_LEASE` (5 min), and deletes it on
+   success. A temporary failure that outlives the retries is left `pending` with a
+   `next_attempt_at`; `RunOutbox` (data plane, at boot then every 30s) claims due rows with a
+   conditional `UPDATE` (so two senders never both send) and re-sends them, backing off 1m →
+   30m. A process that dies mid-send leaves a lease that expires, so the next process retries
+   it — that is the restart guarantee. It gives up after `OUTBOX_MAX_ATTEMPTS` (12) or
+   `OUTBOX_MAX_AGE` (6h) and marks the row `failed` (kept 30 days) with `alert.notify.failed`.
+   - **The payload is the `AlertMail`, never the channel config**: the channel is re-read **in
+     the row's project** at send time, so no credential is copied and a deleted channel fails
+     the row.
+   - **Order per (channel, rule):** a row is not due while an older pending row for the same
+     pair exists, and the router queues (instead of sending) behind one, so a resolution is
+     never delivered ahead of the firing it resolves.
+   - **At least once:** a destination that took the request but did not answer is retried
+     and may notify twice. PagerDuty dedupes on `dedup_key`, Courier on `Idempotency-Key`;
+     webhooks and Slack do not.
+   - If MariaDB is down the send still happens, without the durable retry
+     (`alert.outbox.enqueue.failed`).
+3. **A path that does not depend on Gmail.** `MAIL_FALLBACK=courier` (with
+   `MAIL_PROVIDER=smtp` and `MONITOR_COURIER_KEY` set) sends server-wide mail whose SMTP attempt
+   failed **temporarily** through Courier's HTTP API instead (`mail.fallback.used`). A
+   permanent SMTP refusal does not fall back — that is a configuration fault to surface. A
+   channel with its own `smtp_host` never falls back. ⚠️ While Courier's `monitor` app is in
+   shadow mode, fallback mail is recorded there but **not delivered**: turn the fallback on
+   once the app is live (or move straight to `MAIL_PROVIDER=courier`). Independently of mail,
+   a `webhook`, `slack` or `pagerduty` channel is a destination that needs no SMTP at all.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAIL_FALLBACK` | `none` | `none` or `courier`. Anything else means `none` and raises preflight `mail.fallback`; `courier` without `MONITOR_COURIER_KEY` raises `mail.fallback_key`. |
+
+**Infrastructure (not in this repo):** the DNS failures came from Docker's embedded resolver.
+Stack 32 (Appleby Monitor, `appleby-core`) should give the monitor-core service an explicit
+`dns:` (the LAN resolver, then a public one) so a flaky upstream on the host does not take
+mail down; the retry and outbox above cover what remains.
+
 ## 9. Rules & guardrails
 
 - Never add an ORM; keep squirrel + native ClickHouse driver + `db.Queryable` for MariaDB.
@@ -2767,6 +2834,8 @@ How Courier errors map:
   pass context as `responder.ErrorWithCause(..., fields)`, never a second `telemetry.Error`.
 - **Emit only through `telemetry/`**, and read `MON_TELEMETRY_*` from plain env
   (`env.LoadTelemetry`) — never from Keyring, never by adding telemetry config to `env.Load`.
+- **Never copy a notification channel's config into `monitor.notification_outbox`.** The
+  payload is the `AlertMail`; the worker re-reads the channel by id in the row's project.
 - **Never put a notification channel's config, an API key, a secret or an address in an
   event** — ids and types only. Name no diagnostic field with a credential fragment
   (`token`, `secret`, `key` under `api_key`…): go-monitor redacts the whole value.

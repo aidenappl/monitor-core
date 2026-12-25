@@ -92,4 +92,12 @@ var TableTenancy = map[string]Tenancy{
 	"monitor.service_groups":        TenancyProject,
 	"monitor.dashboards":            TenancyProject,
 	"monitor.saved_views":           TenancyProject,
+
+	// ---- monitor: alert delivery (140) ----
+	// Every row carries the project of the rule that fired, and the channel is
+	// re-read IN that project before a send — that lookup is the boundary. The
+	// table's own reads are the zone-wide outbox worker's (no request, like
+	// ListEnabledAlertRules) and are addressed by server-minted ids; there is
+	// no HTTP surface over it.
+	"monitor.notification_outbox": TenancyProject,
 }

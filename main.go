@@ -662,6 +662,16 @@ func main() {
 				defer telemetry.Recover(ctx, "alert-evaluator", "alert evaluation stopped: no rule fires or resolves until the process restarts")
 				evaluator.Run(ctx)
 			}()
+
+			// The notification outbox worker: re-sends alert notifications that
+			// failed temporarily, including any a previous process left behind
+			// (alerts/delivery.go). It runs once immediately, so a restart
+			// picks those up without waiting a poll interval.
+			outbox := alerts.NewDelivery(alerts.NewNotifier())
+			go func() {
+				defer telemetry.Recover(ctx, "alert-outbox", "queued alert notifications are no longer retried until the process restarts")
+				outbox.RunOutbox(ctx)
+			}()
 		}
 	}
 

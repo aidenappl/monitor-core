@@ -27,10 +27,12 @@ type AlertContext struct {
 
 type Router struct {
 	notifier *Notifier
+	delivery *Delivery
 }
 
 func NewRouter() *Router {
-	return &Router{notifier: NewNotifier()}
+	n := NewNotifier()
+	return &Router{notifier: n, delivery: NewDelivery(n)}
 }
 
 // BuildAlertContext derives the routable facts of a firing rule.
@@ -171,39 +173,17 @@ func (r *Router) Route(ctx context.Context, alertCtx *AlertContext, rule *struct
 
 		// Dispatch each channel notification on its own goroutine so a single
 		// slow/unreachable channel can't block rule evaluation (the router runs
-		// on the evaluator's single goroutine). The notifier already applies its
-		// own 10s timeout per send; the recover guards against a panicking
-		// notifier taking the process down.
-		status := alertCtx.Status
+		// on the evaluator's single goroutine) — Deliver blocks through its
+		// in-process retries. Deliver writes the outbox row before the first
+		// attempt, retries temporary failures, and leaves what still fails to
+		// RunOutbox (see delivery.go). The recover guards against a panicking
+		// notifier taking the process down; the outbox row's lease expiring is
+		// what retries a notification whose goroutine died.
 		mail := alertMailFor(alertCtx, rule, time.Now())
-		ruleID, project := rule.ID, rule.Project
+		project := rule.Project
 		go func(ch *structs.NotificationChannel) {
-			defer telemetry.Recover(ctx, "alert-notify", "one alert notification was not sent")
-
-			start := time.Now()
-			sendErr := r.notifier.SendAlert(ch, mail)
-			// The channel's id and type, never its config: a Slack or webhook
-			// URL is the credential. NotifyError carries the destination's
-			// status code with the URL already stripped.
-			if sendErr != nil {
-				telemetry.ErrorCoalesced(ctx, "alert.notify.failed:"+ch.ID, "alert.notify.failed", sendErr, map[string]any{
-					"channel_id":   ch.ID,
-					"channel_type": ch.Type,
-					"rule_id":      ruleID,
-					"project":      project,
-					"alert_status": status,
-					"duration_ms":  time.Since(start).Milliseconds(),
-					"reason":       "delivery_failed",
-					"outcome":      "alert not delivered to this channel",
-				})
-				return
-			}
-			telemetry.Debug(ctx, "alert.notify.sent", map[string]any{
-				"channel_id":   ch.ID,
-				"channel_type": ch.Type,
-				"rule_id":      ruleID,
-				"alert_status": status,
-			})
+			defer telemetry.Recover(ctx, "alert-notify", "one alert notification was not sent; its outbox row is retried once its lease expires")
+			r.delivery.Deliver(ctx, ch, mail, project)
 		}(ch)
 	}
 
