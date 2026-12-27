@@ -65,7 +65,7 @@ func AnalyticsHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryAnalytics(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -109,7 +109,7 @@ func TimeSeriesHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryTimeSeries(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "too many") || strings.Contains(err.Error(), "too large") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -149,7 +149,7 @@ func TopNHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryTopN(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -184,7 +184,7 @@ func GaugeHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryGauge(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -224,7 +224,7 @@ func CompareHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryCompare(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -276,7 +276,7 @@ func AnalyticsQueryHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryAnalytics(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "too many") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -325,7 +325,7 @@ func TimeSeriesQueryHandler(w http.ResponseWriter, r *http.Request) {
 
 	result, err := services.QueryTimeSeries(r.Context(), &query)
 	if err != nil {
-		if strings.Contains(err.Error(), "invalid") || strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "too many") || strings.Contains(err.Error(), "too large") {
+		if isClientQueryError(err) {
 			responder.Error(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -422,4 +422,17 @@ func parseAnalyticsFilterKey(key string) (string, string) {
 	}
 
 	return key, "eq"
+}
+
+// isClientQueryError reports whether a services.Query* error was caused by the
+// request (a bad field, aggregation, operator, interval or range) rather than
+// by ClickHouse, so the handler answers 400 instead of 500.
+func isClientQueryError(err error) bool {
+	msg := err.Error()
+	for _, s := range []string{"invalid", "required", "too many", "too large", "unsupported", "only supported"} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
 }
